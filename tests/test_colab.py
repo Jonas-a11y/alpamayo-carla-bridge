@@ -813,3 +813,18 @@ def test_local_server_reports_world_readiness_failure(server_lifecycle):
             server_lifecycle["wait_for_server"](process, "127.0.0.1", 2000, timeout=0.1)
     finally:
         server_lifecycle["stop_server"](process)
+
+
+def test_quick_run_installs_only_the_selected_runtime_and_skips_contract_checks(notebook):
+    calls = []
+    scope = {"QUICK_RUN": True, "VARIANT": "edge", "RESULTS": {}, "UV": "uv", "REPO": Path("/repo"),
+             "CARLA_VERSION": "1.0", "YOLO_DETECTION": True, "RUN_CARLA_DRIVE": True, "START_CARLA_IN_COLAB": True,
+             "ENV_PYTHON": {"edge": "edge/bin/python"}, "RUNTIMES": ("edge",),
+             "run_check": lambda name, command, **kwargs: calls.append((name, command)),
+             "shutil": SimpleNamespace(which=lambda name: "/usr/bin/ffmpeg"), "Path": Path}
+    exec(compile(notebook["install"], "<install>", "exec"), scope)
+    exec(compile(notebook["contracts"], "<contracts>", "exec"), scope)
+    assert [name for name, _ in calls] == ["torch-edge", "runtime-edge", "versions-edge"]
+    assert calls[1][1][-1] == "/repo[edge,test,video,yolo]"
+    assert scope["CONTRACTS_OK"] is True
+    assert {scope["RESULTS"][name]["status"] for name in ("tests-edge", "tests-nano-super", "wheel-import")} == {"SKIPPED"}
