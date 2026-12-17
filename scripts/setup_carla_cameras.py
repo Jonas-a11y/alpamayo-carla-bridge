@@ -61,18 +61,21 @@ def main() -> None:
         camera_mgr.spawn_all()
 
         # Let the sensors warm up.
-        for _ in range(5):
+        for index in range(5):
             frame_id = carla_client.tick()
+            logger.info("Camera warmup %d/5", index + 1)
             time.sleep(0.1)
 
         # Collect one set of frames.
+        logger.info("Waiting for synchronized camera previews…")
         frames = camera_mgr.collect_frames(frame_id)
-        for cam_name, frame in frames.items():
+        for index, (cam_name, frame) in enumerate(frames.items(), 1):
             frame_array = frame.rgb
             out_path = output_dir / f"{cam_name}.jpg"
             img = Image.fromarray(frame_array)
             img.save(out_path, "JPEG", quality=95)
-            logger.info("Saved preview: %s (%dx%d)", out_path, frame_array.shape[1], frame_array.shape[0])
+            logger.info("Saved preview %d/%d: %s (%dx%d)",
+                        index, len(frames), out_path, frame_array.shape[1], frame_array.shape[0])
 
         logger.info("All previews saved to %s", output_dir)
 

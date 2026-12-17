@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import random
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
@@ -31,6 +32,10 @@ class CarlaClient:
         """
         self._cfg_carla = config["carla"]
         self._cfg_vehicle = config["vehicle"]
+        self.initial_speed_kmh = float(self._cfg_vehicle.get("initial_speed_kmh", 0.0))
+        max_speed_kmh = config.get("controller", {}).get("target_speed_kmh", 30.0)
+        if not math.isfinite(self.initial_speed_kmh) or not 0 <= self.initial_speed_kmh <= max_speed_kmh:
+            raise ValueError("vehicle.initial_speed_kmh must be finite, nonnegative and no greater than controller.target_speed_kmh")
         self.client: Optional[carla.Client] = None
         self.world: Optional[carla.World] = None
         self.vehicle: Optional[carla.Actor] = None
@@ -44,7 +49,7 @@ class CarlaClient:
     # ------------------------------------------------------------------
 
     def connect(self) -> carla.World:
-        """Connect to the CARLA server and load the requested world.
+        """Connect and load the requested world, or reuse it when ``world`` is ``None``.
 
         Returns:
             The ``carla.World`` handle.
@@ -61,15 +66,17 @@ class CarlaClient:
         self.client.set_timeout(float(timeout))
 
         target_world = self._cfg_carla.get("world", "Town03")
-        available = [m.split("/")[-1] for m in self.client.get_available_maps()]
-        if target_world not in available:
-            logger.warning(
-                "Map '%s' not available (%s). Using current world.", target_world, available
-            )
-            self.world = self.client.get_world()
-        else:
-            logger.info("Loading world '%s'…", target_world)
-            self.world = self.client.load_world(target_world)
+        self.world = self.client.get_world()
+        current_map = self.world.get_map().name.split("/")[-1]
+        if target_world is not None and target_world.split("/")[-1] != current_map:
+            available = [m.split("/")[-1] for m in self.client.get_available_maps()]
+            if target_world.split("/")[-1] not in available:
+                logger.warning(
+                    "Map '%s' not available (%s). Using current world.", target_world, available
+                )
+            else:
+                logger.info("Loading world '%s'…", target_world)
+                self.world = self.client.load_world(target_world)
 
         self._setup_sync_mode()
         logger.info("Connected. World: %s", self.world.get_map().name)

@@ -118,7 +118,8 @@ def test_controller_steers_left_and_uses_model_time_grid():
                                        "controller": {"longitudinal_pid": [1, 0, 0]}})
     result = controller.compute([[0.5*i, 0.1*i] for i in range(1, 65)], 10)
     assert result.steer < 0
-    assert result.throttle == pytest.approx((math.hypot(0.5, 0.1)*10*3.6 - 10)/30)
+    assert controller.desired_speed_kmh == pytest.approx(math.hypot(0.5, 0.1)*10*3.6)
+    assert result.throttle == 1.0
     # The first second says stop; distant future motion must not trigger throttle.
     stop = [[0, 0]]*10 + [[i, 0] for i in range(1, 55)]
     result = controller.compute(stop, 10)
