@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -18,10 +18,20 @@ MODEL_IDS = {
 
 @dataclass
 class AlpamayoOutput:
-    """One candidate: 64 ego-frame XY waypoints at +0.1 through +6.4 seconds."""
+    """Driven candidate: 64 ego-frame XY waypoints at +0.1 through +6.4 seconds.
+
+    ``candidates`` and ``candidate_reasoning`` keep every sample in model order.
+    """
 
     trajectory: list[list[float]]
     reasoning: str
+    candidates: list[list[list[float]]] = field(default_factory=list)
+    candidate_reasoning: list[str] = field(default_factory=list)
+    selected: int = 0
+
+    def choose(self, index: int) -> AlpamayoOutput:
+        return replace(self, trajectory=self.candidates[index], reasoning=self.candidate_reasoning[index],
+                       selected=index)
 
 
 class AlpamayoInference:
@@ -93,7 +103,7 @@ class AlpamayoInference:
         self._model = model
 
     def predict(self, sample: dict[str, Any]) -> AlpamayoOutput:
-        """Return candidate zero; propagate failures without invented trajectories.
+        """Return all candidates with candidate zero selected; propagate failures.
 
         Selection uses neither future ground truth nor Edge's placeholder log
         probability. Each candidate has its own reasoning trace.
@@ -141,5 +151,6 @@ class AlpamayoInference:
             raise ValueError("Model returned unexpected trajectory shapes")
         if not torch.isfinite(xyz).all() or not torch.isfinite(rotations).all():
             raise ValueError("Model returned a non-finite trajectory")
-        reasoning = str(extra["cot"][0][0][0])
-        return AlpamayoOutput(xyz[0, 0, 0, :, :2].float().cpu().tolist(), reasoning)
+        candidates = xyz[0, 0, :, :, :2].float().cpu().tolist()
+        reasoning = [str(text) for text in extra["cot"][0][0]]
+        return AlpamayoOutput(candidates[0], reasoning[0], candidates, reasoning)

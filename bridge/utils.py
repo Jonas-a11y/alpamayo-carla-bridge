@@ -40,8 +40,11 @@ def load_config(path: str | Path = "config.yaml", *, model: str | None = None) -
             params["variant"] = model
             params.pop("model_id", None)
             params.pop("revision", None)
+            # Six samples follow Edge's closed-loop protocol; one 10B sample already needs about 24 GB.
+            params["num_traj_samples"] = 1
             if model in ("r1", "super"):
                 params.pop("nav_text", None)
+                config.setdefault("navigation", {})["route"] = False
     return config
 
 

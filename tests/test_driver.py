@@ -39,6 +39,9 @@ class Actor:
     def get_velocity(self):
         return self.velocity
 
+    def is_at_traffic_light(self):
+        return False
+
     def get_physics_control(self):
         return SimpleNamespace(steering_curve=[SimpleNamespace(x=0, y=1)],
                                wheels=[SimpleNamespace(position=SimpleNamespace(x=x, y=0, z=35), max_steer_angle=angle)
@@ -74,7 +77,8 @@ class World:
 
     def get_map(self):
         return SimpleNamespace(name="TestTown", get_spawn_points=lambda: [
-            SimpleNamespace(location=SimpleNamespace(x=0, y=0, z=0))])
+            SimpleNamespace(location=SimpleNamespace(x=0, y=0, z=0))],
+            get_waypoint=lambda location, **kwargs: SimpleNamespace(is_junction=False))
 
     def get_blueprint_library(self):
         def find(kind):
@@ -115,12 +119,14 @@ def simulation(monkeypatch):
         Vector3D=lambda **kwargs: SimpleNamespace(**kwargs),
         Rotation=lambda **kwargs: SimpleNamespace(**kwargs),
         Transform=lambda *args: args,
+        LaneType=SimpleNamespace(Driving=2), TrafficLightState=SimpleNamespace(Red="Red"),
         VehicleControl=lambda throttle=0, steer=0, brake=0: SimpleNamespace(
             throttle=throttle, steer=steer, brake=brake))
     monkeypatch.setitem(sys.modules, "carla", carla)
     config = load_config()
     config["cameras"]["resolution"] = [6, 4]
     config["recording"]["enabled"] = False
+    config["navigation"]["route"] = False  # The fixture world has no lane graph.
     return config, world
 
 
@@ -381,7 +387,7 @@ def test_collision_policy_keeps_detection_and_controls_continuation(
 
     def collide():
         bridge.client.collision_sensor.listener(SimpleNamespace(
-            other_actor=SimpleNamespace(type_id="vehicle.test", id=42)))
+            frame=world.frame, other_actor=SimpleNamespace(type_id="vehicle.test", id=42)))
 
     def predict(_):
         if during_inference:
@@ -493,3 +499,96 @@ def test_drive_controls_and_records_the_selected_smoothed_path(simulation, monke
         segment_speed = np.linalg.norm(np.diff(second.control_trajectory[:10], axis=0, prepend=[[0, 0]]), axis=1).mean() * 36
         assert bridge.controller.desired_speed_kmh == pytest.approx(segment_speed)
         assert records[1]["control"] == second.command.to_dict()
+
+
+@pytest.mark.parametrize("monitor", [False, True])
+def test_detector_records_teacher_fields_and_optional_safety_brake(simulation, monkeypatch, tmp_path, monitor):
+    from bridge.detector import Detection, ObjectDetector
+
+    config, _ = simulation
+    config["recording"]["enabled"] = True
+    config["detector"] = {"enabled": True, "safety_monitor": monitor}
+    bridge = CarlaBridge(config, tmp_path)
+    monkeypatch.setattr(bridge.inference, "load", lambda: None)
+    monkeypatch.setattr(ObjectDetector, "load", lambda self: None)
+    car = Detection("car", 0.9, [1, 1, 3, 3], [2.0, 0.0])
+    seen = []
+    monkeypatch.setattr(ObjectDetector, "detect", lambda self, rgb: seen.append(rgb.shape) or [car])
+    monkeypatch.setattr(bridge.inference, "predict", lambda sample: AlpamayoOutput(
+        [[i / 10, 0] for i in range(1, 65)], "Continue"))
+    with bridge:
+        result = bridge.step()
+        record = json.loads((bridge.session_dir / "data.jsonl").read_text())
+    assert seen == [(4, 6, 3)]
+    assert record["detections"] == [car.to_dict()]
+    assert record["nav_text"] == "Continue straight"
+    assert record["inference_seconds"] >= 0
+    assert record["model_control"]["throttle"] > 0
+    assert record["safety_override"] is monitor
+    assert (result.command.brake == 1 and result.command.throttle == 0) is monitor
+    assert record["control"] == result.command.to_dict()
+
+
+def test_metrics_summarise_collisions_lane_invasions_and_are_saved_on_close(simulation, monkeypatch, tmp_path):
+    config, world = simulation
+    config["recording"]["enabled"] = True
+    bridge = CarlaBridge(config, tmp_path)
+    monkeypatch.setattr(bridge.inference, "load", lambda: None)
+    monkeypatch.setattr(bridge.inference, "predict", lambda sample: AlpamayoOutput(
+        [[i / 10, 0] for i in range(1, 65)], "Continue"))
+    with bridge:
+        sensors = {actor.kind: actor for actor in world.actors}
+        sensors["sensor.other.collision"].listener(SimpleNamespace(
+            frame=world.frame, other_actor=SimpleNamespace(type_id="walker.pedestrian.0001", id=7)))
+        sensors["sensor.other.lane_invasion"].listener(SimpleNamespace(
+            crossed_lane_markings=[SimpleNamespace(type="SolidSolid")]))
+        bridge.step()
+        bridge.step()
+        session = bridge.session_dir
+    metrics = json.loads((session / "metrics.json").read_text())
+    assert metrics["steps"] == 2
+    assert metrics["collisions"]["pedestrian"] == 1
+    assert metrics["lane_invasions"] == 1 and metrics["solid_line_crossings"] == 1
+    assert metrics["infraction_penalty"] == pytest.approx(1 / 2)
+
+
+def test_route_navigation_and_candidate_selection_feed_the_model_and_teacher_record(simulation, monkeypatch, tmp_path):
+    from test_navigation import Lane, Waypoint
+
+    config, world = simulation
+    config["recording"]["enabled"] = True
+    config["navigation"] = {"route": True, "route_length_m": 100, "seed": 1}
+    config["vehicle"]["initial_speed_kmh"] = 10   # history capture drives about 6 m along the route
+    lane = Lane([[10, 0], [10, 1000]])   # the fixture vehicle faces world +Y at x=10
+    road = world.get_map()
+    road.get_waypoint = lambda location, **kwargs: Waypoint(lane, max(0.0, location.y))
+    world.get_map = lambda: road
+    bridge = CarlaBridge(config, tmp_path)
+    monkeypatch.setattr(bridge.inference, "load", lambda: None)
+    plans = [[[i / 10, 0] for i in range(1, 65)], [[i / 10, i / 100] for i in range(1, 65)]]
+    seen = []
+
+    def predict(sample):
+        seen.append(sample["nav_text"])
+        return AlpamayoOutput(plans[0], "a", plans, ["a", "b"])
+
+    monkeypatch.setattr(bridge.inference, "predict", predict)
+    monkeypatch.setattr(bridge.selector, "select", lambda candidates, state: 1)
+    with bridge:
+        result = bridge.step()
+        record = json.loads((bridge.session_dir / "data.jsonl").read_text())
+        session = bridge.session_dir
+    assert seen == [["Continue straight"]]
+    assert result.output.trajectory == plans[1] and result.output.reasoning == "b"
+    assert record["predicted_trajectory"] == plans[1] and record["selected_candidate"] == 1
+    assert record["candidate_trajectories"] == plans and record["candidate_reasoning"] == ["a", "b"]
+    metrics = json.loads((session / "metrics.json").read_text())
+    assert 0 < metrics["route_completion"] < 1 and metrics["route_replans"] == 0
+
+
+def test_route_navigation_is_rejected_for_variants_without_navigation(simulation):
+    config, _ = simulation
+    config["alpamayo"] = {"variant": "super"}
+    config["navigation"] = {"route": True}
+    with pytest.raises(ValueError, match="navigation.route"):
+        CarlaBridge(config)

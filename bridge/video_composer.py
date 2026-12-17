@@ -97,6 +97,17 @@ def overlay_trajectory(
     return img
 
 
+def draw_detections(img: Image.Image, detections: List[dict]) -> Image.Image:
+    """Draw recorded detector boxes, with label and flat-road distance, in place."""
+    draw = ImageDraw.Draw(img)
+    for detection in detections:
+        x1, y1, x2, y2 = detection["box"]
+        draw.rectangle((x1, y1, x2, y2), outline=(255, 200, 0), width=3)
+        distance = f" {detection['ground_xy'][0]:.0f} m" if detection.get("ground_xy") else ""
+        draw.text((x1 + 3, max(0, y1 - 14)), f"{detection['label']}{distance}", fill=(255, 200, 0))
+    return img
+
+
 class VideoComposer:
     """Reads a recording session directory and produces a composite MP4 video.
 
@@ -118,6 +129,7 @@ class VideoComposer:
         calibration = self._load_metadata().get("config", config or {})
         self._camera_config = calibration.get("cameras", {})
         self._ego_origin_x = calibration.get("vehicle", {}).get("rear_axle_x", 0.0)
+        self._detector_camera = calibration.get("detector", {}).get("camera", "front_wide")
 
         rec_cfg = (config or {}).get("recording", {})
         self._width: int = rec_cfg.get("video_width", 1920)
@@ -247,6 +259,8 @@ class VideoComposer:
             if cam_img is not None:
                 if cam_name in ("front_wide", "front_tele"):
                     cam_img = self._overlay_trajectory(cam_img, record, cam_name)
+                if cam_name == self._detector_camera:
+                    cam_img = draw_detections(cam_img, record.get("detections", []))
                 cam_img = ImageOps.pad(cam_img, (cam_w, row_h),
                                       method=Image.Resampling.LANCZOS, color=_DARK_BG_RGB)
                 canvas.paste(cam_img, (x, y))
@@ -287,6 +301,8 @@ class VideoComposer:
             row4_h,
             record.get("control", {}),
             record.get("desired_speed_kmh"),
+            record.get("nav_text", ""),
+            record.get("safety_override", False),
         )
         canvas.paste(status_img, (0, y4))
 
@@ -436,6 +452,8 @@ class VideoComposer:
         height: int,
         control: Dict[str, float],
         desired_speed_kmh: float | None,
+        nav_text: str = "",
+        safety_override: bool = False,
     ) -> Image.Image:
         """Render the bottom status bar.
 
@@ -448,6 +466,8 @@ class VideoComposer:
             height: Pixel height.
             control: Recorded throttle, steering and brake.
             desired_speed_kmh: Recorded near-term controller target, when available.
+            nav_text: Navigation instruction given to the model for this step.
+            safety_override: Whether the safety monitor replaced the model's control.
 
         Returns:
             PIL Image.
@@ -463,6 +483,12 @@ class VideoComposer:
         draw.text((20, 32), f"Throttle: {control.get('throttle', 0):.3f} | "
                   f"Steer: {control.get('steer', 0):+.3f} | Brake: {control.get('brake', 0):.3f}",
                   fill=_WHITE_RGB, font=self._font_small or ImageFont.load_default())
+        if nav_text or safety_override:
+            text = f"Nav: {nav_text}" if nav_text else ""
+            if safety_override:
+                text += " | SAFETY BRAKE" if text else "SAFETY BRAKE"
+            draw.text((20, 56), text, fill=_RED_RGB if safety_override else _WHITE_RGB,
+                      font=self._font_small or ImageFont.load_default())
 
         return img
 
