@@ -28,6 +28,45 @@ def worker(notebook):
     return ast.literal_eval(notebook["worker"].body[0].value)
 
 
+@pytest.mark.parametrize("filename,variable", [("carla_colab.ipynb", "CARLA_TEST"),
+                                               ("alpamayo_colab.ipynb", "CARLA_LOCAL")])
+def test_late_server_start_recovers_from_permanently_failed_client(filename, variable):
+    path = Path(__file__).parents[1] / "notebooks" / filename
+    cells = json.loads(path.read_text())["cells"]
+    script = next(ast.literal_eval(node.value) for cell in cells if cell["cell_type"] == "code"
+                  for node in ast.parse("".join(cell["source"])).body
+                  if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name)
+                  and target.id == variable for target in node.targets))
+    wait = next(node for node in ast.parse(script).body
+                if isinstance(node, ast.FunctionDef) and node.name == "wait_for_server")
+    server = SimpleNamespace(ready=False)
+
+    class Client:
+        def __init__(self, host, port):
+            self.connected = server.ready
+
+        def set_timeout(self, timeout):
+            pass
+
+        def get_server_version(self):
+            if not self.connected:
+                raise RuntimeError("Initial connection was refused")
+            return "0.9.16"
+
+        def get_world(self):
+            return "Town01 world"
+
+    clock = SimpleNamespace(monotonic=time.monotonic, sleep=lambda _: setattr(server, "ready", True))
+    scope = dict(time=clock, carla=SimpleNamespace(Client=Client))
+    exec(compile(ast.Module(body=[wait], type_ignores=[]), "<CARLA readiness>", "exec"), scope)
+    options = {"timeout": 0.2}
+    if variable == "CARLA_TEST":
+        options["info"] = {}
+    client, world = scope["wait_for_server"](SimpleNamespace(poll=lambda: None), "127.0.0.1", 2000, **options)
+    assert world == "Town01 world"
+    assert client.get_server_version() == "0.9.16"
+
+
 def test_failed_worker_still_runs_gpu_and_exports_report(notebook, tmp_path, monkeypatch):
     report = tmp_path / "report"
     stale = report / "cpu-rpc"
@@ -41,7 +80,7 @@ def test_failed_worker_still_runs_gpu_and_exports_report(notebook, tmp_path, mon
         "if mode == 'cpu-rpc': raise SystemExit(7)\n"
         "output = Path(sys.argv[2]) / mode; output.mkdir()\n"
         "(output / 'result.json').write_text(json.dumps({'status': 'PASSED', 'mode': mode}))\n")
-    scope = dict(json=json, shutil=shutil, subprocess=subprocess, time=time,
+    scope = dict(json=json, os=os, Path=Path, shutil=shutil, subprocess=subprocess, time=time,
                  ROOT=tmp_path, REPORT=report, RESULTS={}, CLIENT_PYTHON=sys.executable,
                  SETUP_OK=True, RENDER_VIDEO=False, MAP="Town01")
     helpers = [node for node in notebook["setup"].body if isinstance(node, ast.FunctionDef)]
@@ -159,7 +198,7 @@ def test_camera_requires_moving_rgb_sequence_and_encodes_video(worker, tmp_path,
                and node.name in {"diagnostic", "test_rgb"}]
     import hashlib
     from queue import Queue
-    scope = dict(json=json, hashlib=hashlib, Queue=Queue, np=np, Image=Image,
+    scope = dict(json=json, hashlib=hashlib, Queue=Queue, np=np, Image=Image, time=time,
                  subprocess=subprocess, carla=SimpleNamespace(
                      Transform=lambda *args: None, Location=lambda **kwargs: None,
                      VehicleControl=lambda **kwargs: None))
