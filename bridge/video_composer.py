@@ -3,9 +3,9 @@
 Layout::
 
     ┌──────────────────────────────────────────────┐
-    │               front_tele (Zoom)              │
-    ├─────────────┬──────────────┬─────────────────┤
     │ front_left  │  front_wide  │  front_right    │
+    ├─────────────┬──────────────┬─────────────────┤
+    │ rear_left   │  front_tele  │  rear_right     │
     ├─────────────┴──────────────┴─────────────────┤
     │ BEV Trajectory Map        │ Reasoning Trace  │
     │ blue=predicted            │ (typewriter)     │
@@ -24,6 +24,7 @@ import logging
 import math
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -32,9 +33,10 @@ import matplotlib
 matplotlib.use("Agg")  # Non-interactive backend — no display needed.
 import matplotlib.pyplot as plt
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from .utils import ego_to_world
+from .camera_geometry import camera_rotation, project_camera
 
 logger = logging.getLogger(__name__)
 
@@ -55,23 +57,44 @@ def project_trajectory(
 
     Predictions use forward/left coordinates at the configured ego origin.
     CARLA camera extrinsics use forward/right/up at the actor origin.
-    Points behind the camera's near plane are omitted. Road height is assumed
+    Points outside the viewport or a monotonic lens branch are omitted. Road height is assumed
     to follow the current ego plane; the bridge's XY output has no height.
     """
     if not trajectory:
         return []
-    width, height = image_size
-    focal = width / (2 * math.tan(math.radians(camera.get("fov", 90)) / 2))
-    pitch, yaw = map(math.radians, (camera.get("pitch", 0), camera.get("yaw", 0)))
-    cp, sp, cy, sy = math.cos(pitch), math.sin(pitch), math.cos(yaw), math.sin(yaw)
-    rotation = np.array([[cp * cy, -sy, -sp * cy],
-                         [cp * sy, cy, -sp * sy], [sp, 0, cp]])
     xy = np.asarray(trajectory)
     points = np.column_stack((xy[:, 0] + ego_origin_x, -xy[:, 1], np.zeros(len(xy))))
     position = [camera.get("x", 1.5), camera.get("y", 0), camera.get("z", 1.6)]
-    local = (points - position) @ rotation
-    return [(width / 2 + focal * right / depth, height / 2 - focal * up / depth)
-            if depth > 0.1 else None for depth, right, up in local]
+    local = (points - position) @ camera_rotation(camera)
+    visible = local[:, 0] > 0.1
+    if "kannala_brandt" in camera:
+        theta2 = np.arctan2(np.hypot(local[:, 1], local[:, 2]), local[:, 0]) ** 2
+        k0, k1, k2, k3 = camera["kannala_brandt"]
+        # The tele polynomial folds outside calibration and can project those rays back into the image.
+        visible &= 1 + theta2 * (3 * k0 + theta2 * (5 * k1 + theta2 * (7 * k2 + theta2 * 9 * k3))) > 0
+    pixels = iter(project_camera(local[visible], camera, image_size))
+    result = []
+    for valid in visible:
+        point = tuple(next(pixels)) if valid else None
+        result.append(point if point is not None and 0 <= point[0] < image_size[0]
+                      and 0 <= point[1] < image_size[1] else None)
+    return result
+
+
+def overlay_trajectory(
+    img: Image.Image, trajectory: List[List[float]], camera: dict | None, ego_origin_x: float,
+) -> Image.Image:
+    """Draw a calibrated predicted path on an RGB image in place."""
+    if not camera or not trajectory:
+        return img
+    pixels = project_trajectory(trajectory, camera, img.size, ego_origin_x)
+    draw = ImageDraw.Draw(img)
+    for visible, group in groupby(pixels, key=lambda point: point is not None):
+        if visible:
+            points = list(group)
+            draw.line(points, fill=(0, 0, 0), width=8)
+            draw.line(points, fill=(40, 230, 255), width=4)
+    return img
 
 
 class VideoComposer:
@@ -100,9 +123,6 @@ class VideoComposer:
         self._width: int = rec_cfg.get("video_width", 1920)
         self._height: int = rec_cfg.get("video_height", 1080)
         self._fps: int = rec_cfg.get("fps", 10)
-
-        run_cfg = (config or {}).get("run", {})
-        self._max_steps: int = run_cfg.get("max_steps", 60)
 
         # Try to load a nice font; fall back to default.
         self._font: Optional[ImageFont.FreeTypeFont] = None
@@ -140,7 +160,7 @@ class VideoComposer:
         Returns:
             Path to the output MP4 file.
         """
-        records = self._load_records()
+        records = self.load_records()
         if not records:
             logger.error("No records found in %s", self._data_path)
             raise FileNotFoundError(f"No data.jsonl in {self._session_dir}")
@@ -157,13 +177,29 @@ class VideoComposer:
         all_actual_positions: List[List[float]] = [
             r.get("actual_position", [0, 0]) for r in records
         ]
+        world_predictions = []
+        for record in records:
+            state = record.get("ego_state", {})
+            world_predictions.append([ego_to_world(x, y, state.get("x", 0), state.get("y", 0),
+                                      math.radians(state.get("yaw", 0)))
+                                      for x, y in record.get("control_trajectory", record.get("predicted_trajectory", []))])
+        positions = np.asarray(all_actual_positions + [p for path in world_predictions for p in path])
+        self._bev_bounds = (positions.min(axis=0) - 2, positions.max(axis=0) + 2)
+        self._start_timestamp_us = records[0].get("ego_state", {}).get("timestamp_us", 0)
 
         # Write frames to a temp directory and encode with ffmpeg.
         with tempfile.TemporaryDirectory() as tmpdir:
+            started = time.monotonic()
             for idx, record in enumerate(records):
-                frame = self._render_frame(record, idx, len(records), all_actual_positions)
+                frame = self._render_frame(record, idx, len(records), all_actual_positions, world_predictions[idx])
                 out_path = Path(tmpdir) / f"frame_{idx:05d}.png"
                 frame.save(str(out_path))
+                completed = idx + 1
+                if completed == 1 or completed % 5 == 0 or completed == len(records):
+                    elapsed = time.monotonic() - started
+                    logger.info("Rendered %d/%d frames (%.0f%%) | %.0fs elapsed, ETA ~%.0fs",
+                                completed, len(records), completed / len(records) * 100,
+                                elapsed, elapsed / completed * (len(records) - completed))
 
             self._encode_video(tmpdir)
 
@@ -180,6 +216,7 @@ class VideoComposer:
         frame_idx: int,
         total_frames: int,
         all_actual_positions: List[List[float]],
+        predicted_world: List[tuple[float, float]],
     ) -> Image.Image:
         """Render a single composite frame.
 
@@ -188,6 +225,7 @@ class VideoComposer:
             frame_idx: Zero-based frame index.
             total_frames: Total number of frames.
             all_actual_positions: All actual positions for BEV history.
+            predicted_world: This frame's prediction in CARLA world coordinates.
 
         Returns:
             A PIL Image of size ``(width, height)``.
@@ -195,46 +233,35 @@ class VideoComposer:
         canvas = Image.new("RGB", (self._width, self._height), _DARK_BG_RGB)
         step = record.get("step", frame_idx + 1)
 
-        # --- Layout dimensions ---
-        # Row 1: front_tele (full width, 30% height)
-        # Row 2: 3 cams side-by-side (full width, 25% height)
-        # Row 3: BEV + Reasoning (full width, 35% height)
-        # Row 4: Status bar (full width, 10% height)
-        row1_h = int(self._height * 0.30)
-        row2_h = int(self._height * 0.25)
-        row3_h = int(self._height * 0.35)
-        row4_h = self._height - row1_h - row2_h - row3_h
-
-        # Row 1: front_tele
-        tele_img = self._load_frame_image(step, "front_tele")
-        if tele_img is not None:
-            tele_img = self._overlay_trajectory(tele_img, record, "front_tele")
-            tele_img = tele_img.resize((self._width, row1_h), Image.LANCZOS)
-            canvas.paste(tele_img, (0, 0))
-        self._draw_label(canvas, "TELE (30° FOV) | cyan: predicted future", 10, 5)
-
-        # Row 2: three cameras side by side
-        cam_w = self._width // 3
-        y2 = row1_h
-        for i, cam_name in enumerate(["front_left", "front_wide", "front_right"]):
+        row_h = int(self._height / 3)
+        row4_h = int(self._height * 0.09)
+        row3_h = self._height - 2 * row_h - row4_h
+        six_cameras = "rear_left" in self._camera_config
+        names = (["front_left", "front_wide", "front_right", "rear_left", "front_tele", "rear_right"]
+                 if six_cameras else ["front_wide", "front_tele", "front_left", "front_right"])
+        columns = 3 if six_cameras else 2
+        cam_w = self._width // columns
+        for i, cam_name in enumerate(names):
+            x, y = (i % columns) * cam_w, (i // columns) * row_h
             cam_img = self._load_frame_image(step, cam_name)
             if cam_img is not None:
-                if cam_name == "front_wide":
+                if cam_name in ("front_wide", "front_tele"):
                     cam_img = self._overlay_trajectory(cam_img, record, cam_name)
-                cam_img = cam_img.resize((cam_w, row2_h), Image.LANCZOS)
-                canvas.paste(cam_img, (i * cam_w, y2))
-            label = cam_name.replace("front_", "").upper()
-            if cam_name == "front_wide":
-                label += " | predicted future"
-            self._draw_label(canvas, label, i * cam_w + 5, y2 + 3)
+                cam_img = ImageOps.pad(cam_img, (cam_w, row_h),
+                                      method=Image.Resampling.LANCZOS, color=_DARK_BG_RGB)
+                canvas.paste(cam_img, (x, y))
+            label = cam_name.replace("_", " ").upper()
+            if cam_name in ("front_wide", "front_tele"):
+                label += " | control path"
+            self._draw_label(canvas, label, x + 5, y + 3)
 
-        # Row 3: BEV (left 55%) + Reasoning (right 45%)
-        y3 = row1_h + row2_h
-        bev_w = int(self._width * 0.55)
+        # Row 3: BEV and reasoning
+        y3 = 2 * row_h
+        bev_w = int(self._width * 0.35)
         reason_w = self._width - bev_w
 
         bev_img = self._render_bev(
-            record.get("predicted_trajectory", []),
+            predicted_world,
             all_actual_positions[: frame_idx + 1],
             record.get("ego_state", {}),
             bev_w,
@@ -250,14 +277,16 @@ class VideoComposer:
         canvas.paste(reason_img, (bev_w, y3))
 
         # Row 4: Status bar
-        y4 = row1_h + row2_h + row3_h
+        y4 = y3 + row3_h
         status_img = self._render_status_bar(
             record.get("ego_state", {}),
             step,
             total_frames,
-            record.get("timestamp", 0),
+            (record.get("ego_state", {}).get("timestamp_us", self._start_timestamp_us) - self._start_timestamp_us) / 1e6,
             self._width,
             row4_h,
+            record.get("control", {}),
+            record.get("desired_speed_kmh"),
         )
         canvas.paste(status_img, (0, y4))
 
@@ -268,18 +297,8 @@ class VideoComposer:
     # ------------------------------------------------------------------
 
     def _overlay_trajectory(self, img: Image.Image, record: dict, camera_name: str) -> Image.Image:
-        camera = self._camera_config.get(camera_name)
-        trajectory = record.get("predicted_trajectory", [])
-        if not camera or not trajectory:
-            return img
-        pixels = project_trajectory(trajectory, camera, img.size, self._ego_origin_x)
-        draw = ImageDraw.Draw(img)
-        for visible, group in groupby(pixels, key=lambda point: point is not None):
-            if visible:
-                points = list(group)
-                draw.line(points, fill=(0, 0, 0), width=8)
-                draw.line(points, fill=(40, 230, 255), width=4)
-        return img
+        return overlay_trajectory(img, record.get("control_trajectory", record.get("predicted_trajectory", [])),
+                                  self._camera_config.get(camera_name), self._ego_origin_x)
 
     def _load_frame_image(self, step: int, cam_name: str) -> Optional[Image.Image]:
         """Load a saved camera frame JPEG.
@@ -298,7 +317,7 @@ class VideoComposer:
 
     def _render_bev(
         self,
-        predicted_traj: List[List[float]],
+        predicted_world: List[tuple[float, float]],
         actual_positions: List[List[float]],
         ego_state: Dict[str, float],
         width: int,
@@ -307,7 +326,7 @@ class VideoComposer:
         """Render a bird's-eye-view trajectory map using matplotlib.
 
         Args:
-            predicted_traj: Predicted waypoints ``[[x,y], ...]`` in ego frame.
+            predicted_world: Predicted waypoints in CARLA world coordinates.
             actual_positions: Historical actual positions in world frame.
             ego_state: Current ego state dict.
             width: Output pixel width.
@@ -334,29 +353,26 @@ class VideoComposer:
         ego_y = ego_state.get("y", 0)
         ax.scatter([ego_x], [ego_y], color="#3cdc3c", s=80, zorder=5, label="Ego")
 
-        # Predicted trajectory (ego-frame → world-frame for plotting).
-        if predicted_traj:
-            import math
-
-            yaw_rad = math.radians(ego_state.get("yaw", 0))
-            pred_xs = []
-            pred_ys = []
-            for wp in predicted_traj:
-                wx, wy = ego_to_world(wp[0], wp[1], ego_x, ego_y, yaw_rad)
-                pred_xs.append(wx)
-                pred_ys.append(wy)
+        if predicted_world:
+            pred_xs, pred_ys = zip(*predicted_world)
             ax.plot(pred_xs, pred_ys, color="#3c78ff", linewidth=2, alpha=0.9, label="Predicted")
 
         ax.legend(fontsize=8, loc="upper left", facecolor="#2a2a30", edgecolor="gray", labelcolor="white")
         ax.tick_params(colors="gray", labelsize=7)
         for spine in ax.spines.values():
             spine.set_color("gray")
-        ax.set_title("Bird's Eye View", color="white", fontsize=10)
-        ax.set_aspect("equal", adjustable="datalim")
+        ax.set_title("Bird's Eye View | fixed scale", color="white", fontsize=10)
+        lower, upper = self._bev_bounds
+        ax.set_xlim(lower[0], upper[0])
+        ax.set_ylim(lower[1], upper[1])
+        ax.set_aspect("equal", adjustable="box")
+        ax.set_xlabel("World X (m)", color="gray", fontsize=7)
+        ax.set_ylabel("World Y (m)", color="gray", fontsize=7)
         ax.grid(True, alpha=0.2, color="gray")
 
         buf = io.BytesIO()
-        fig.savefig(buf, format="png", bbox_inches="tight", pad_inches=0.1)
+        fig.tight_layout(pad=0.4)
+        fig.savefig(buf, format="png")
         plt.close(fig)
         buf.seek(0)
         img = Image.open(buf).convert("RGB").resize((width, height), Image.LANCZOS)
@@ -415,9 +431,11 @@ class VideoComposer:
         ego_state: Dict[str, float],
         step: int,
         total_steps: int,
-        timestamp: float,
+        elapsed: float,
         width: int,
         height: int,
+        control: Dict[str, float],
+        desired_speed_kmh: float | None,
     ) -> Image.Image:
         """Render the bottom status bar.
 
@@ -425,9 +443,11 @@ class VideoComposer:
             ego_state: Current ego state.
             step: Current step number.
             total_steps: Total steps in the recording.
-            timestamp: Unix timestamp.
+            elapsed: Simulation seconds since the first recorded frame.
             width: Pixel width.
             height: Pixel height.
+            control: Recorded throttle, steering and brake.
+            desired_speed_kmh: Recorded near-term controller target, when available.
 
         Returns:
             PIL Image.
@@ -437,18 +457,12 @@ class VideoComposer:
         font = self._font or ImageFont.load_default()
 
         speed = ego_state.get("speed_kmh", 0.0)
-        elapsed = step * 0.1  # Approximate at 10 Hz
-
-        parts = [
-            f"Speed: {speed:.1f} km/h",
-            f"Step: {step}/{self._max_steps}",
-            f"Time: {elapsed:.1f}s",
-        ]
-        text = "   │   ".join(parts)
-
-        # Center the text.
-        y_center = max(0, (height - 22) // 2)
-        draw.text((20, y_center), text, fill=_WHITE_RGB, font=font)
+        target = f"{desired_speed_kmh:.2f}" if desired_speed_kmh is not None else "n/a"
+        draw.text((20, 8), f"Speed: {speed:.2f} km/h | Target: {target} km/h | "
+                  f"Step: {step}/{total_steps} | Sim: {elapsed:.1f}s", fill=_WHITE_RGB, font=font)
+        draw.text((20, 32), f"Throttle: {control.get('throttle', 0):.3f} | "
+                  f"Steer: {control.get('steer', 0):+.3f} | Brake: {control.get('brake', 0):.3f}",
+                  fill=_WHITE_RGB, font=self._font_small or ImageFont.load_default())
 
         return img
 
@@ -463,25 +477,31 @@ class VideoComposer:
         x: int,
         y: int,
     ) -> None:
-        """Draw a small translucent label on the canvas."""
+        """Keep camera labels readable over bright road images."""
         draw = ImageDraw.Draw(canvas)
         font = self._font_small or ImageFont.load_default()
+        left, top, right, bottom = draw.textbbox((x, y), text, font=font)
+        draw.rectangle((left - 2, top - 2, right + 2, bottom + 2), fill=_DARK_BG_RGB)
         draw.text((x, y), text, fill=(220, 220, 220), font=font)
 
     # ------------------------------------------------------------------
     # Data loading
     # ------------------------------------------------------------------
 
-    def _load_records(self) -> List[Dict[str, Any]]:
-        """Load all JSONL records from the session."""
+    def load_records(self) -> List[Dict[str, Any]]:
+        """Read completed records, retaining the prefix after an interrupted write."""
         if not self._data_path.exists():
             return []
         records: List[Dict[str, Any]] = []
         with open(self._data_path) as f:
             for line in f:
-                line = line.strip()
-                if line:
-                    records.append(json.loads(line))
+                if line.strip():
+                    try:
+                        records.append(json.loads(line))
+                    except json.JSONDecodeError:
+                        if line.endswith("\n"):
+                            raise
+                        logger.warning("Ignoring unfinished final record in %s", self._data_path)
         return records
 
     def _load_metadata(self) -> Dict[str, Any]:

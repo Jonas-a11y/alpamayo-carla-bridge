@@ -26,9 +26,11 @@ lifecycle. Optional simulator, model and video imports happen only when used.
    sampling method. It validates finite output shapes and returns candidate zero
    and its own reasoning. It propagates failures rather than generating a fallback.
 7. `TrajectoryController` translates ego-frame waypoints into CARLA throttle,
-   steering and brake. Speed estimation uses the model's 10 Hz trajectory grid.
+   steering and brake. Optional temporal smoothing aligns and averages successive
+   plans before control; raw predictions remain recorded. Speed estimation uses
+   the model's 10 Hz trajectory grid.
 8. Optional `Recorder` saves all current camera views and telemetry. Optional
-   `VideoComposer` renders the four front views, reasoning and world-space paths.
+   `VideoComposer` renders all active camera views, reasoning and world-space paths.
 
 ## Lifecycle and time
 
@@ -38,7 +40,10 @@ R1/1.5/Super's ego history. `step()` captures the next tick and applies the next
 The world waits during inference; this is synchronous simulation, not a
 real-time autonomous-driving deployment.
 
-A failed step commands full braking and raises. Context exit destroys sensors
+Collisions are logged and latch `CarlaClient.crashed`. By default the drive
+continues; `run.stop_on_collision: true` makes collisions fail the step, including
+those detected during inference. A failed step commands full braking and raises.
+Context exit destroys sensors
 and vehicle and restores previous world settings, including after partial startup
 failure. CLI failures return a nonzero exit status. Only the bridge should tick
 this synchronous world; a competing client can invalidate its observations.

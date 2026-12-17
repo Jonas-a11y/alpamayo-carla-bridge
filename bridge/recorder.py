@@ -114,9 +114,12 @@ class Recorder:
         step: int,
         frames: Dict[str, np.ndarray],
         predicted_trajectory: List[List[float]],
+        control_trajectory: List[List[float]],
         reasoning_trace: str,
         ego_state: Dict[str, float],
         control: Dict[str, float],
+        desired_speed_kmh: float,
+        planned_acceleration_ms2: float,
     ) -> None:
         """Save one driving step's data.
 
@@ -124,9 +127,12 @@ class Recorder:
             step: Step number (1-indexed).
             frames: Camera name → RGB numpy array.
             predicted_trajectory: List of ``[x, y]`` waypoints.
+            control_trajectory: Waypoints actually supplied to the controller after optional smoothing.
             reasoning_trace: Text from Alpamayo.
             ego_state: Serialised ego state dict.
             control: Serialised vehicle control dict.
+            desired_speed_kmh: Controller target derived from the near-term waypoints.
+            planned_acceleration_ms2: Fitted velocity slope over the first predicted second.
         """
         if not self._enabled:
             return
@@ -144,9 +150,12 @@ class Recorder:
             "timestamp": time.time(),
             "ego_state": ego_state,
             "predicted_trajectory": predicted_trajectory,
+            "control_trajectory": control_trajectory,
             "actual_position": [ego_state.get("x", 0.0), ego_state.get("y", 0.0)],
             "reasoning_trace": reasoning_trace,
             "control": control,
+            "desired_speed_kmh": desired_speed_kmh,
+            "planned_acceleration_ms2": planned_acceleration_ms2,
         }
         if self._data_file is not None:
             self._data_file.write(json.dumps(record, default=str) + "\n")

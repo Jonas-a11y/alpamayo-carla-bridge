@@ -5,56 +5,82 @@ carla:
   world: "Town03"
   sync_mode: true
   fixed_delta: 0.1  # 10 Hz
+  camera_renderer: "raster"  # Native fisheye on 1.0; calibrated pinhole remap on 0.9.16.
 
 vehicle:
   blueprint: "vehicle.tesla.model3"
+  initial_speed_kmh: 0  # Held during startup history only; released for the first model decision.
   rear_axle_x: -1.4  # Approximate rear-axle offset from actor origin; calibrate for other vehicles.
 
 cameras:
-  resolution: [800, 600]
-  front_wide:
-    fov: 120
-    x: 1.5
-    y: 0.0
-    z: 1.6
-    pitch: 0
-    yaw: 0
+  resolution: [1280, 720]
+  # Public RDS-HQ rig; positions below include the -1.4 m rear-axle offset.
   front_left:
-    fov: 120
-    x: 0.6
-    y: -0.9
-    z: 1.6
-    pitch: 0
-    yaw: -90
+    fov: 120.0
+    x: 1.072564
+    y: -0.93782
+    z: 0.917814
+    pitch: -0.909268
+    yaw: -66.083303
+    roll: -0.289044
+    focal_length_px: 921.978679
+    kannala_brandt: [-0.020325173, 0.015561344, -0.019556958, 0.008121544]
+    principal_point_px: [965.79980657, 546.77842273]
+  front_wide:
+    fov: 120.0
+    x: 0.296904
+    y: 0.010188
+    z: 1.435701
+    pitch: -0.443195
+    yaw: 0.48923
+    roll: 0.155228
+    focal_length_px: 925.540742
+    kannala_brandt: [-0.041555584, 0.067146887, -0.078102726, 0.03195425]
+    principal_point_px: [957.85292258, 537.02554301]
   front_right:
-    fov: 120
-    x: 0.6
-    y: 0.9
-    z: 1.6
-    pitch: 0
-    yaw: 90
-  front_tele:
-    fov: 30
-    x: 1.5
-    y: 0.0
-    z: 1.6
-    pitch: 0
-    yaw: 0
-
+    fov: 120.0
+    x: 1.078202
+    y: 0.954542
+    z: 0.928658
+    pitch: 1.410818
+    yaw: 66.837341
+    roll: -0.175652
+    focal_length_px: 917.283211
+    kannala_brandt: [-0.007380577, -0.015709779, 0.017383842, -0.007038902]
+    principal_point_px: [960.73577164, 539.01147371]
   rear_left:
-    fov: 70
-    x: -1.5
-    y: -0.7
-    z: 1.6
-    pitch: 0
-    yaw: -135
+    fov: 70.0
+    x: 0.628755
+    y: -1.039446
+    z: 0.885386
+    pitch: -3.134268
+    yaw: -151.680637
+    roll: 0.666026
+    focal_length_px: 1570.851575
+    kannala_brandt: [-0.033947816, 0.401793972, -1.702209054, 2.126361486]
+    principal_point_px: [976.85215933, 562.69828079]
   rear_right:
-    fov: 70
-    x: -1.5
-    y: 0.7
-    z: 1.6
-    pitch: 0
-    yaw: 135
+    fov: 70.0
+    x: 0.607933
+    y: 1.005456
+    z: 0.896404
+    pitch: -1.211118
+    yaw: 162.200838
+    roll: 0.535919
+    focal_length_px: 1560.629773
+    kannala_brandt: [0.009383454, 0.079461877, -0.582353954, 0.775536694]
+    principal_point_px: [970.96068574, 549.93512723]
+  front_tele:
+    fov: 30.0
+    x: 0.26703
+    y: -0.073855
+    z: 1.443884
+    pitch: 0.575408
+    yaw: 0.872023
+    roll: -0.244831
+    focal_length_px: 3687.24837
+    kannala_brandt: [0.058971681, -1.359812221, 23.21701466, -149.2217783]
+    principal_point_px: [966.87830919, 548.33546092]
 
 alpamayo:
   variant: "edge"
@@ -67,15 +93,17 @@ alpamayo:
   num_traj_samples: 1
 
 controller:
-  lateral_pid: [1.0, 0.0, 0.1]       # P, I, D
-  longitudinal_pid: [0.5, 0.0, 0.05]
+  longitudinal_pid: [0.1, 0.0, 0.005]  # P, I, D on km/h; steering uses measured wheel geometry.
+  acceleration_feedforward: 0.45  # Model 3 starting gain: throttle per planned m/s²; validate other vehicles.
   target_speed_kmh: 30
-  max_throttle: 0.6
+  max_throttle: 1.0
+  trajectory_smoothing: false  # Experimental 60% current / 40% aligned previous plan; Colab toggle overrides this.
   max_brake: 0.8
   max_steer: 0.7
 
 run:
   max_steps: 60
+  stop_on_collision: false
 
 recording:
   enabled: true
