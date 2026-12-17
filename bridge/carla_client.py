@@ -41,6 +41,9 @@ class CarlaClient:
         self.vehicle: Optional[carla.Actor] = None
         self.collision_sensor: Optional[carla.Actor] = None
         self.crashed: bool = False
+        # Sensor callbacks append (type_id, actor id, frame) and lane-marking type lists for metrics.
+        self.collision_events: list[tuple[str, int, int]] = []
+        self.lane_invasion_events: list[list[str]] = []
         self._original_settings: Optional[carla.WorldSettings] = None
         self._actors_to_destroy: list[carla.Actor] = []
 
@@ -57,6 +60,8 @@ class CarlaClient:
         import carla
 
         self.crashed = False
+        self.collision_events = []
+        self.lane_invasion_events = []
         host = self._cfg_carla["host"]
         port = self._cfg_carla["port"]
         timeout = self._cfg_carla.get("timeout", 30)
@@ -165,10 +170,22 @@ class CarlaClient:
             other = event.other_actor
             logger.warning("COLLISION with %s (id=%d)", other.type_id, other.id)
             self.crashed = True
+            self.collision_events.append((other.type_id, other.id, event.frame))
 
         self.collision_sensor.listen(_on_collision)
         logger.info("Collision sensor attached.")
         return self.collision_sensor
+
+    def attach_lane_invasion_sensor(self) -> carla.Actor:
+        """Record the marking types of every lane invasion for the run metrics."""
+        import carla
+
+        bp = self.world.get_blueprint_library().find("sensor.other.lane_invasion")
+        sensor = self.world.spawn_actor(bp, carla.Transform(carla.Location(x=0, y=0, z=0)), attach_to=self.vehicle)
+        self._actors_to_destroy.append(sensor)
+        sensor.listen(lambda event: self.lane_invasion_events.append(
+            [str(marking.type) for marking in event.crossed_lane_markings]))
+        return sensor
 
     # ------------------------------------------------------------------
     # World tick helper

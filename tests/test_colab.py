@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw
 import pytest
 
 from bridge import load_config
+from bridge.detector import Detection
 from bridge.video_composer import project_trajectory
 
 
@@ -573,7 +574,8 @@ def test_notebook_drive_reuses_current_world(notebook, tmp_path, monkeypatch, ca
         "live_preview": True, "trajectory_smoothing": True,
         "stop_on_collision": failure == "collision",
         "initial_speed_kmh": 10, "max_speed_kmh": 30, "camera_resolution": [640, 360],
-        "camera_renderer": "raster", "traffic_vehicles": 0}))
+        "camera_renderer": "raster", "traffic_vehicles": 0, "route_navigation": True, "route_seed": 3,
+        "trajectory_samples": 0, "yolo_detection": True, "safety_monitor": True}))
     cleaned = []
 
     class Bridge:
@@ -587,6 +589,9 @@ def test_notebook_drive_reuses_current_world(notebook, tmp_path, monkeypatch, ca
             assert config["run"]["max_steps"] == 2
             assert config["cameras"]["resolution"] == [640, 360]
             assert config["carla"]["camera_renderer"] == "raster"
+            assert config["navigation"]["route"] is True and config["navigation"]["seed"] == 3
+            assert config["alpamayo"]["num_traj_samples"] == 6
+            assert config["detector"]["enabled"] is True and config["detector"]["safety_monitor"] is True
             self.client = SimpleNamespace(crashed=False, world=SimpleNamespace(
                 get_map=lambda: SimpleNamespace(name="Town10HD_Opt")))
             self.controller = SimpleNamespace(desired_speed_kmh=0.0, planned_acceleration_ms2=0.0)
@@ -599,12 +604,17 @@ def test_notebook_drive_reuses_current_world(notebook, tmp_path, monkeypatch, ca
         def __exit__(self, *args):
             cleaned.append(True)
 
+        def metrics_summary(self):
+            return {"steps": self.steps, "driving_score": None}
+
         def step(self):
             self.steps += 1
             if failure is not None and self.steps == 2:
                 self.client.crashed = failure == "collision"
                 raise RuntimeError(f"{failure} detected")
-            return SimpleNamespace(output=SimpleNamespace(trajectory=[[0, 0]] * 64),
+            return SimpleNamespace(output=SimpleNamespace(trajectory=[[0, 0]] * 64, selected=2),
+                nav_text="Turn left in 20m", safety_override=self.steps == 1,
+                detections=[Detection("car", 0.9, [20, 20, 120, 120], [12.0, 0.0])],
                 control_trajectory=[[index / 2, 0] for index in range(1, 65)],
                 state=SimpleNamespace(frame=21 + self.steps, x=10, y=20, speed_kmh=0.0),
                 command=SimpleNamespace(to_dict=lambda: {"throttle": 0.1}),
@@ -634,12 +644,16 @@ def test_notebook_drive_reuses_current_world(notebook, tmp_path, monkeypatch, ca
     assert info["trajectory_smoothing"] is True and info["max_throttle"] == 1.0
     assert info["driving_quality"] == "NOT_EVALUATED"
     assert info["traffic"]["spawned"] == 0
+    assert info["metrics"] == {"steps": 2, "driving_score": None}
     preview = np.asarray(Image.open(tmp_path / 'carla-live.jpg'))
+    box = (preview[:, :, 0] > 200) & (preview[:, :, 1] > 150) & (preview[:, :, 2] < 90)
+    assert box[40:120, 18:25].sum() > 100  # left box edge, below the caption
     assert preview[-20, -20].astype(int) == pytest.approx([140 if failure is None else 100, 110, 160], abs=5)
     cyan = (preview[:, :, 0] < 100) & (preview[:, :, 1] > 180) & (preview[:, :, 2] > 200)
     assert cyan.sum() > 20
     log = capsys.readouterr().out
     assert '[Live] Frame 22' in log
+    assert "Nav 'Turn left in 20m'; Kandidat 2; NOTBREMSUNG" in log
     assert ('[Live] Frame 23' in log) == (failure is None)
     assert not (tmp_path / 'carla-live.tmp.jpg').exists()
     assert cleaned
@@ -689,11 +703,15 @@ def test_traffic_skips_occupied_spawns_and_cleans_up_on_drive_failure(notebook, 
         def __exit__(self, *args):
             closed.append(True)
 
+        def metrics_summary(self):
+            return {}
+
         def step(self):
             assert sync_states == [True] and len(autopilot) == 2
             if fail_step:
                 raise RuntimeError("inference failed")
-            return SimpleNamespace(output=SimpleNamespace(trajectory=[[1, 0]] * 64),
+            return SimpleNamespace(output=SimpleNamespace(trajectory=[[1, 0]] * 64, selected=0),
+                nav_text="Continue straight", safety_override=False, detections=None,
                 state=SimpleNamespace(frame=24, x=10, y=20, speed_kmh=15),
                 command=SimpleNamespace(to_dict=lambda: {"throttle": 0.0}))
 
@@ -795,3 +813,18 @@ def test_local_server_reports_world_readiness_failure(server_lifecycle):
             server_lifecycle["wait_for_server"](process, "127.0.0.1", 2000, timeout=0.1)
     finally:
         server_lifecycle["stop_server"](process)
+
+
+def test_quick_run_installs_only_the_selected_runtime_and_skips_contract_checks(notebook):
+    calls = []
+    scope = {"QUICK_RUN": True, "VARIANT": "edge", "RESULTS": {}, "UV": "uv", "REPO": Path("/repo"),
+             "CARLA_VERSION": "1.0", "YOLO_DETECTION": True, "RUN_CARLA_DRIVE": True, "START_CARLA_IN_COLAB": True,
+             "ENV_PYTHON": {"edge": "edge/bin/python"}, "RUNTIMES": ("edge",),
+             "run_check": lambda name, command, **kwargs: calls.append((name, command)),
+             "shutil": SimpleNamespace(which=lambda name: "/usr/bin/ffmpeg"), "Path": Path}
+    exec(compile(notebook["install"], "<install>", "exec"), scope)
+    exec(compile(notebook["contracts"], "<contracts>", "exec"), scope)
+    assert [name for name, _ in calls] == ["torch-edge", "runtime-edge", "versions-edge"]
+    assert calls[1][1][-1] == "/repo[edge,test,video,yolo]"
+    assert scope["CONTRACTS_OK"] is True
+    assert {scope["RESULTS"][name]["status"] for name in ("tests-edge", "tests-nano-super", "wheel-import")} == {"SKIPPED"}

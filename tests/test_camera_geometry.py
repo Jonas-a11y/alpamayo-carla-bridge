@@ -44,3 +44,22 @@ def test_projection_accounts_for_camera_roll_and_has_a_proper_rotation():
     actor_ray = np.array([[10, 2, 1]]) @ rotation.T
     camera_ray = actor_ray @ rotation
     np.testing.assert_allclose(project_camera(camera_ray, camera, (640, 360)), [[384, 148]])
+
+
+@pytest.mark.parametrize("camera", [load_config()["cameras"]["front_wide"],
+                                    {"x": 1.5, "z": 1.6, "pitch": -5, "fov": 90}])
+def test_ground_pixels_unproject_to_the_projected_ego_waypoints(camera):
+    from bridge.camera_geometry import ground_points
+    from bridge.video_composer import project_trajectory
+
+    trajectory = [[6.0, 0.0], [12.0, 2.5], [25.0, -3.0], [40.0, 1.0]]
+    pixels = project_trajectory(trajectory, camera, (1280, 720), -1.4)
+    assert all(pixels)
+    np.testing.assert_allclose(ground_points(np.array(pixels), camera, (1280, 720), -1.4), trajectory, atol=1e-3)
+
+
+def test_pixels_above_the_horizon_have_no_ground_point():
+    from bridge.camera_geometry import ground_points
+
+    camera = {"x": 1.5, "z": 1.6, "fov": 90}
+    assert np.isnan(ground_points(np.array([[640.0, 100.0]]), camera, (1280, 720), 0)).all()

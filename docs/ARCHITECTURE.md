@@ -23,13 +23,18 @@ lifecycle. Optional simulator, model and video imports happen only when used.
    frames each and 16 poses. 1.5 accepts optional navigation; R1 and the standard
    Super trajectory path omit it.
 6. `AlpamayoInference` calls the matching official loader/helper and trajectory
-   sampling method. It validates finite output shapes and returns candidate zero
-   and its own reasoning. It propagates failures rather than generating a fallback.
+   sampling method. It validates finite output shapes and returns every candidate
+   with its own reasoning. It propagates failures rather than generating a fallback.
+   `CandidateSelector` drives the candidate closest to the previous plan, and
+   `RouteNavigator` supplies turn-by-turn text (see [DRIVING.md](DRIVING.md)).
 7. `TrajectoryController` translates ego-frame waypoints into CARLA throttle,
    steering and brake. Optional temporal smoothing aligns and averages successive
    plans before control; raw predictions remain recorded. Speed estimation uses
    the model's 10 Hz trajectory grid.
-8. Optional `Recorder` saves all current camera views and telemetry. Optional
+8. Optional `ObjectDetector` runs YOLO on one camera; the optional safety monitor
+   brakes for road users on the planned path. `DriveMetrics` collects
+   Leaderboard-style infractions and route completion into `metrics.json`.
+9. Optional `Recorder` saves all current camera views and telemetry. Optional
    `VideoComposer` renders all active camera views, reasoning and world-space paths.
 
 ## Lifecycle and time

@@ -71,8 +71,8 @@ config["recording"]["enabled"] = False
 
 with CarlaBridge(config) as bridge:
     for _ in range(10):
-        result = bridge.step(nav_text="Follow the current lane.")
-        print(result.state.timestamp_us, result.output.trajectory[0])
+        result = bridge.step()  # Route text such as "Turn left in 23m" when navigation.route is on
+        print(result.state.timestamp_us, result.nav_text, result.output.trajectory[0])
         print(result.output.reasoning)
 ~~~
 
@@ -81,6 +81,10 @@ For R1 or Super, call `bridge.step()` without navigation text. Selecting a
 *different* model through `load_config(..., model=...)` or `--model` resets the
 previous checkpoint ID/revision and removes navigation for variants that do
 not use it. Selecting the existing variant preserves its pinned/custom checkpoint.
+
+Route navigation, six-sample candidate selection, run metrics, optional YOLO
+detection and a safety monitor are described in [driving quality and teacher
+data](docs/DRIVING.md).
 
 The context manager loads the model, spawns the rig, captures real history while
 braking, and restores actors/world settings on exit. Restarting the same bridge

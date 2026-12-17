@@ -37,15 +37,10 @@ def project_camera(local: np.ndarray, camera: dict, image_size: tuple[int, int])
                             cy * height / 1080 - fy * up * scale))
 
 
-def lens_remap(camera: dict, image_size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, float]:
-    """Map a calibrated fisheye image to a wide-enough CARLA pinhole render.
-
-    The inverse polynomial is solved once per camera. The render FOV includes
-    corner rays as well as horizontal/vertical edges; callbacks only interpolate.
-    """
+def _undistort(u: np.ndarray, v: np.ndarray, camera: dict, image_size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
+    """Return pinhole right/depth and down/depth for calibrated lens pixels (Newton inverse)."""
     width, height = image_size
     cx, cy = camera["principal_point_px"]
-    v, u = np.indices((height, width), dtype=np.float32)
     x = (u - cx * width / 1920) / (camera["focal_length_px"] * width / 1920)
     y = (v - cy * height / 1080) / (camera["focal_length_px"] * height / 1080)
     radius = np.hypot(x, y)
@@ -56,7 +51,39 @@ def lens_remap(camera: dict, image_size: tuple[int, int]) -> tuple[np.ndarray, n
         derivative = 1 + t2 * (3 * k0 + t2 * (5 * k1 + t2 * (7 * k2 + t2 * 9 * k3)))
         theta -= (_lens_radius(theta, camera["kannala_brandt"]) - radius) / derivative
     scale = np.divide(np.tan(theta), radius, out=np.ones_like(radius), where=radius > 0)
-    x, y = x * scale, y * scale
+    return x * scale, y * scale
+
+
+def ground_points(pixels: np.ndarray, camera: dict, image_size: tuple[int, int], ego_origin_x: float) -> np.ndarray:
+    """Intersect pixel rays with the actor's ground plane; return ego forward/left metres.
+
+    Inverse of the trajectory overlay projection, under the same flat-road
+    assumption. Rays that do not hit the ground in front of the camera are NaN.
+    """
+    u, v = np.asarray(pixels, dtype=float).T
+    if "kannala_brandt" in camera:
+        right, down = _undistort(u, v, camera, image_size)
+    else:
+        width, height = image_size
+        focal = width / (2 * math.tan(math.radians(camera.get("fov", 90)) / 2))
+        right, down = (u - width / 2) / focal, (v - height / 2) / focal
+    rays = np.column_stack((np.ones_like(right), right, -down)) @ camera_rotation(camera).T
+    position = np.array([camera.get("x", 1.5), camera.get("y", 0), camera.get("z", 1.6)])
+    with np.errstate(divide="ignore", invalid="ignore"):
+        distance = np.where(rays[:, 2] < 0, -position[2] / rays[:, 2], np.nan)
+    ground = position + rays * distance[:, None]
+    return np.column_stack((ground[:, 0] - ego_origin_x, -ground[:, 1]))
+
+
+def lens_remap(camera: dict, image_size: tuple[int, int]) -> tuple[np.ndarray, np.ndarray, float]:
+    """Map a calibrated fisheye image to a wide-enough CARLA pinhole render.
+
+    The inverse polynomial is solved once per camera. The render FOV includes
+    corner rays as well as horizontal/vertical edges; callbacks only interpolate.
+    """
+    width, height = image_size
+    v, u = np.indices((height, width), dtype=np.float32)
+    x, y = _undistort(u, v, camera, image_size)
     half_fov_tan = max(float(np.abs(x).max()), float(np.abs(y).max()) * width / height) * 1.01
     fov = math.degrees(2 * math.atan(half_fov_tan))
     focal = width / (2 * half_fov_tan)

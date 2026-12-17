@@ -120,6 +120,7 @@ class Recorder:
         control: Dict[str, float],
         desired_speed_kmh: float,
         planned_acceleration_ms2: float,
+        extra: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Save one driving step's data.
 
@@ -133,6 +134,7 @@ class Recorder:
             control: Serialised vehicle control dict.
             desired_speed_kmh: Controller target derived from the near-term waypoints.
             planned_acceleration_ms2: Fitted velocity slope over the first predicted second.
+            extra: Further JSON fields, e.g. navigation, detections and safety overrides.
         """
         if not self._enabled:
             return
@@ -156,10 +158,15 @@ class Recorder:
             "control": control,
             "desired_speed_kmh": desired_speed_kmh,
             "planned_acceleration_ms2": planned_acceleration_ms2,
+            **(extra or {}),
         }
         if self._data_file is not None:
             self._data_file.write(json.dumps(record, default=str) + "\n")
             self._data_file.flush()
+
+    def save_metrics(self, metrics: Dict[str, Any]) -> None:
+        if self._enabled and self._session_dir.exists():
+            (self._session_dir / "metrics.json").write_text(json.dumps(metrics, indent=2))
 
     def finalise(self) -> None:
         """Close the data file and log summary."""

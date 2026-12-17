@@ -53,10 +53,11 @@ at a random spawn point. Only one client should advance this synchronous world.
    Keep the server running while using the bridge.
 
 3. In the bridge checkout, copy `config.yaml` to `my-config.yaml` and edit it.
-   Set `carla.host`/`port` to your server, choose an installed `carla.world`,
-   and set `alpamayo.nav_text` to your intended instruction, such as
-   `Follow the current lane.` Keep `sync_mode: true` and `fixed_delta: 0.1`.
-   Navigation is supplied text; the bridge has no map-based route planner.
+   Set `carla.host`/`port` to your server and choose an installed `carla.world`.
+   Keep `sync_mode: true` and `fixed_delta: 0.1`. With `navigation.route: true`
+   the bridge plans a lane-graph route and sends turn-by-turn text; otherwise it
+   sends `alpamayo.nav_text` (default `Continue straight`). See
+   [driving quality](DRIVING.md).
 
 4. Inspect the cameras before loading the model:
 
@@ -107,8 +108,9 @@ config["recording"]["enabled"] = False
 
 with CarlaBridge(config) as bridge:
     for _ in range(10):
-        result = bridge.step(nav_text="Follow the current lane.")
+        result = bridge.step()
         print("simulation microseconds:", result.state.timestamp_us)
+        print("navigation:", result.nav_text)
         print("first waypoint:", result.output.trajectory[0])
         print("reasoning:", result.output.reasoning)
         print("control:", result.command.to_dict())

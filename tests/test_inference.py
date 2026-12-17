@@ -58,6 +58,11 @@ def test_edge_loader_native_sampling_and_candidate_selection(monkeypatch):
     np.testing.assert_allclose(result.trajectory[0], [0.1, 0])
     assert len(result.trajectory) == 64
     assert result.reasoning == "first"
+    assert len(result.candidates) == 2 and result.candidates[0] == result.trajectory
+    assert result.candidates[1][0] == [0.0, 0.0]
+    assert result.candidate_reasoning == ["first", "second"]
+    second = result.choose(1)
+    assert (second.trajectory, second.reasoning, second.selected) == (result.candidates[1], "second", 1)
 
 
 @pytest.mark.edge

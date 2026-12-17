@@ -88,9 +88,15 @@ alpamayo:
   revision: "f8951d095de3589b3face1dec3f4394c8ecedb38"
   device: "cuda"
   dtype: "bfloat16"
-  nav_text: "Follow the current lane."  # Explicit lane-following intent, not map-based routing.
+  nav_text: "Continue straight"  # Trained wording; used when no route text is available.
   attn_implementation: "sdpa"
-  num_traj_samples: 1
+  num_traj_samples: 6  # Edge closed-loop protocol (AlpaSim); other variants are switched to 1.
+  trajectory_selection: "closest_lateral"  # Stay with the previous plan's mode; "first" takes sample 0.
+
+navigation:
+  route: true  # Random lane-graph route; sends "Turn left in 30m"-style text (edge/r15 only).
+  route_length_m: 1000  # Target distance for route completion.
+  seed: null  # Junction choices; set an integer for repeatable routes.
 
 controller:
   longitudinal_pid: [0.1, 0.0, 0.005]  # P, I, D on km/h; steering uses measured wheel geometry.
@@ -100,6 +106,13 @@ controller:
   trajectory_smoothing: false  # Experimental 60% current / 40% aligned previous plan; Colab toggle overrides this.
   max_brake: 0.8
   max_steer: 0.7
+
+detector:
+  enabled: false  # Optional YOLO road-user detection on one camera (pip install .[yolo], AGPL-3.0).
+  weights: "yolo26n.pt"  # Pretrained COCO weights; Ultralytics downloads them on first use.
+  camera: "front_wide"
+  confidence: 0.35
+  safety_monitor: false  # Emergency brake for detected road users on the planned path within stopping distance.
 
 run:
   max_steps: 60

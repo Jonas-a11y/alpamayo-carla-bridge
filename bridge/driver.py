@@ -14,9 +14,13 @@ import numpy as np
 from .alpamayo_inference import MODEL_IDS, AlpamayoInference, AlpamayoOutput
 from .camera_manager import CameraManager
 from .carla_client import CarlaClient
+from .detector import Detection, ObjectDetector, blocking_detection
 from .ego_motion import EgoMotionTracker, EgoState
+from .metrics import DriveMetrics
+from .navigation import RouteNavigator
 from .observation import ObservationBuffer
 from .trajectory_controller import TrajectoryController, VehicleCommand
+from .trajectory_selection import CandidateSelector
 from .utils import load_config, setup_logging
 
 logger = logging.getLogger(__name__)
@@ -29,6 +33,9 @@ class DriveStep:
     command: VehicleCommand
     frames: dict[str, np.ndarray]
     control_trajectory: list[list[float]]
+    nav_text: str = ""
+    detections: list[Detection] | None = None
+    safety_override: bool = False
 
 
 class CarlaBridge:
@@ -51,6 +58,16 @@ class CarlaBridge:
             raise ValueError("Set alpamayo.nav_text to the intended navigation instruction")
         if self.inference.variant in ("r1", "super") and self._nav_text:
             raise ValueError("Remove alpamayo.nav_text for r1/super; this path does not use navigation")
+        self._navigation_cfg = config.get("navigation", {})
+        if self._navigation_cfg.get("route", False) and self.inference.variant in ("r1", "super"):
+            raise ValueError("Disable navigation.route for r1/super; this path does not use navigation")
+        self.navigator: RouteNavigator | None = None
+        self.selector = CandidateSelector(config.get("alpamayo", {}).get("trajectory_selection", "closest_lateral"))
+        detector_cfg = config.get("detector", {})
+        self.detector = ObjectDetector(config) if detector_cfg.get("enabled", False) else None
+        self._safety_monitor = self.detector is not None and detector_cfg.get("safety_monitor", False)
+        self.metrics = DriveMetrics()
+        self._map = None
         self.client = CarlaClient(config)
         self.controller = TrajectoryController(config)
         self._tracker = EgoMotionTracker(origin_x=config.get("vehicle", {}).get("rear_axle_x", 0.0))
@@ -71,10 +88,16 @@ class CarlaBridge:
             self.controller.reset()
             self._step = 0
             self._recorder = None
+            self.metrics = DriveMetrics()
+            self.selector.reset()
+            self.navigator = None
             logger.info("Preparing %s model…", self.inference.variant)
             self.inference.load()
+            if self.detector is not None:
+                self.detector.load()
             logger.info("Model ready; connecting to CARLA…")
             world = self.client.connect()
+            self._map = world.get_map()
             vehicle = self.client.spawn_vehicle()
             vehicle.apply_control(carla.VehicleControl(brake=1.0))
             if self.client.initial_speed_kmh > 0:
@@ -89,11 +112,19 @@ class CarlaBridge:
             self._cameras = CameraManager(world, vehicle, self.config)
             self._cameras.spawn_all()
             self.client.attach_collision_sensor()
+            self.client.attach_lane_invasion_sensor()
             # The first UE5 rt_lens tick can omit its image (CARLA issue #10230).
             # Initialise GPU capture before starting the frame-complete history.
             logger.info("Initialising camera rendering for 2 ticks before history capture…")
             for _ in range(2):
                 self.client.tick()
+            if self._navigation_cfg.get("route", False):
+                self.navigator = RouteNavigator(self._map, length_m=self._navigation_cfg.get("route_length_m", 1000.0),
+                                                seed=self._navigation_cfg.get("seed"))
+                # Synchronous actors report their spawn pose only after a tick.
+                self.navigator.plan(vehicle.get_transform().location)
+                logger.info("Planned a %.0f m lane-graph route for turn-by-turn navigation",
+                            self.navigator.length_m)
             logger.info("Collecting camera history…")
             while not self.observations.ready:
                 _, state = self._capture()
@@ -138,25 +169,74 @@ class CarlaBridge:
             if self._initial_velocity_active:
                 self._release_initial_velocity()
                 logger.info("Initial-speed hold released; model takes over at %.2f km/h", state.speed_kmh)
-            output = self.inference.predict(self.observations.sample(
-                self._nav_text if nav_text is None else nav_text,
-            ))
+            route_text = self.navigator.update(state) if self.navigator is not None else None
+            nav_text = nav_text if nav_text is not None else route_text or self._nav_text
+            started = time.perf_counter()
+            output = self.inference.predict(self.observations.sample(nav_text))
+            inference_seconds = time.perf_counter() - started
+            if len(output.candidates) > 1:
+                output = output.choose(self.selector.select(output.candidates, state))
             control_trajectory = self.controller.prepare_trajectory(output.trajectory, state)
-            command = self.controller.compute(control_trajectory, state.speed_kmh)
+            model_command = command = self.controller.compute(control_trajectory, state.speed_kmh)
+            detections, blocker = None, None
+            if self.detector is not None:
+                detections = self.detector.detect(frames[self.detector.camera].rgb)
+                if self._safety_monitor:
+                    blocker = blocking_detection(detections, control_trajectory, state.speed_kmh)
+                if blocker is not None:
+                    logger.warning("Safety monitor: %s %.1f m ahead on the planned path; emergency brake",
+                                   blocker.label, blocker.ground_xy[0])
+                    command = VehicleCommand(brake=1.0)
             if self.client.crashed and self._stop_on_collision:
                 raise RuntimeError("Collision detected; stopping the bridge")
             self.client.vehicle.apply_control(carla.VehicleControl(**command.to_dict()))
             self._step += 1
+            self._update_metrics(state, inference_seconds, blocker is not None)
             rgb = {name: frame.rgb for name, frame in frames.items()}
             if self._recorder is not None:
+                extra = {"nav_text": nav_text, "inference_seconds": round(inference_seconds, 4),
+                         "model_control": model_command.to_dict(), "safety_override": blocker is not None}
+                if len(output.candidates) > 1:
+                    extra.update(selected_candidate=output.selected, candidate_trajectories=output.candidates,
+                                 candidate_reasoning=output.candidate_reasoning)
+                if detections is not None:
+                    extra["detections"] = [detection.to_dict() for detection in detections]
                 self._recorder.save_step(self._step, rgb, output.trajectory, control_trajectory, output.reasoning,
                                          state.to_dict(), command.to_dict(), self.controller.desired_speed_kmh,
-                                         self.controller.planned_acceleration_ms2)
-            return DriveStep(state, output, command, rgb, control_trajectory)
+                                         self.controller.planned_acceleration_ms2, extra)
+            return DriveStep(state, output, command, rgb, control_trajectory, nav_text, detections,
+                             blocker is not None)
         except BaseException:
             self._release_initial_velocity()
             self.client.vehicle.apply_control(carla.VehicleControl(brake=1.0))
             raise
+
+    def _drain_sensor_events(self) -> None:
+        while self.client.collision_events:
+            self.metrics.record_collision(*self.client.collision_events.pop(0))
+        while self.client.lane_invasion_events:
+            self.metrics.record_lane_invasion(self.client.lane_invasion_events.pop(0))
+
+    def _update_metrics(self, state: EgoState, inference_seconds: float, intervention: bool) -> None:
+        import carla
+
+        vehicle = self.client.vehicle
+        light = None
+        if vehicle.is_at_traffic_light():
+            light = (vehicle.get_traffic_light().id,
+                     vehicle.get_traffic_light_state() == carla.TrafficLightState.Red)
+        offroad = self._map.get_waypoint(vehicle.get_transform().location, project_to_road=False,
+                                         lane_type=carla.LaneType.Driving) is None
+        self._drain_sensor_events()
+        self.metrics.update(state, inference_seconds=inference_seconds, traffic_light=light,
+                            offroad=offroad, intervention=intervention)
+
+    def metrics_summary(self) -> dict:
+        """Leaderboard-style run metrics; sensor events are drained first."""
+        self._drain_sensor_events()
+        if self.navigator is None:
+            return self.metrics.summary()
+        return {**self.metrics.summary(self.navigator.completion), "route_replans": self.navigator.replans}
 
     def _release_initial_velocity(self) -> None:
         if self._initial_velocity_active:
@@ -171,6 +251,7 @@ class CarlaBridge:
         try:
             self._release_initial_velocity()
             if self._recorder is not None:
+                self._recorder.save_metrics(self.metrics_summary())
                 self._recorder.finalise()
         finally:
             try:
